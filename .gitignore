@@ -1,0 +1,20 @@
+# python
+venv/
+__pycache__/
+*.pyc
+
+# training artifacts (regenerable)
+runs/
+logs/
+checkpoints/
+*.zip
+*.pkl
+*.mp4
+render_test.png
+MJMODEL.TXT
+MUJOCO_LOG.TXT
+
+# platformio
+SelfRisingRobot/.pio/
+SelfRisingRobot/test/pc/build/
+RL/.robo1_imu_*.xml
