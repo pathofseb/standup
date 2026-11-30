@@ -1,82 +1,88 @@
 # ESP32-C3 deployment
 
-Target: ESP32-C3 super mini, 2x MG90S on a separate 5 V buck, MPU6050 on the foot over I2C.
-Policy: `RL/runs/2026-10-10_23-54-38` (hard starts: 84 % got up, 76 % stayed).
-Network: `obs[8] -> normalize -> Linear(8,64) tanh -> Linear(64,64) tanh -> Linear(64,2) -> clip +-1.57 rad`.
+The robot uses an ESP32-C3 Super Mini, an MPU6050 on the foot, two MG90S servos, and a separate 5 V buck supply for the servos. The released policy is in `RL/pretrained/`. Run the commands below from the repository root with the Python environment described in the main README.
 
-## Observation
+## Wiring and calibration
 
-| idx | sim                               | hardware                                                                         |
-|-----|-----------------------------------|----------------------------------------------------------------------------------|
-| 0-2 | world +z in the foot frame        | complementary filter (`imu_filter.c`) on accel + gyro, remapped by `IMU_TO_FOOT` |
-| 3-5 | foot angular velocity, rad/s      | gyro, bias-corrected, remapped, averaged over the 20 ms tick                     |
-| 6-7 | last commanded servo targets, rad | the slew-limited values sent last tick                                           |
+| Connection | ESP32-C3 pin or supply |
+| --- | --- |
+| MPU6050 SDA | GPIO 6 |
+| MPU6050 SCL | GPIO 7 |
+| MPU6050 address | `0x68` |
+| Lower servo signal | GPIO 4 |
+| Upper servo signal | GPIO 3 |
+| Servo power | Separate regulated 5 V supply |
+| Servo supply ground | Common with board and IMU ground |
 
-Foot frame: x = servo1 hinge axis, y = servo2 hinge axis, z = up when standing.
+The IMU is mounted with a 180-degree rotation around z relative to the simulated foot frame. `IMU_TO_FOOT` in `src/main.cpp` therefore negates x and y. Foot x is the lower hinge axis, foot y is the upper hinge axis, and foot z points up when standing. Both servo signs are +1 on this build. Check signs and centers for another assembly.
 
-## Pipeline
+The servo centers are 1500 us, with 750 us/rad and pulse limits of 500–2500 us. Both joints at zero should form a straight arm. The pulse limits allow about ±1.33 rad, while the policy can request ±1.57 rad. The corrected lower/upper GPIO assignment was established by an IMU sweep on October 28, 2026.
 
-    cd RL
-    ../venv/bin/python export_policy.py runs/2026-10-10_23-54-38       # -> lib/policy/policy_weights.h + test/pc/policy_vectors.h
-    ../SelfRisingRobot/test/pc/run.sh                                   # PC bit check, builds libpolicy.so
-    ../venv/bin/python eval_c_policy.py runs/2026-10-10_23-54-38 [--q]  # C policy drives the sim (--q: int16 path)
-    ../venv/bin/python eval_imu_obs.py runs/2026-10-10_23-54-38 [--raw] [--noise] [--delay-ms 10]
-    cd ../SelfRisingRobot && ~/.platformio/penv/bin/pio run              # build for the C3
+## Build and upload
 
-## Sim results (2026-10-17)
+```sh
+python -m pip install platformio==6.1.19
+pio run -d SelfRisingRobot -e dry_run
+pio run -d SelfRisingRobot -e dry_run --target upload --upload-port /dev/ttyACM0
+pio device monitor --port /dev/ttyACM0 --baud 115200
+```
 
-| test | result |
-|------|--------|
-| PC bit check | 200 vectors, max abs(C - SB3) = 8.3e-7; int16 path 2e-3 rad |
-| C policy, true obs | lockstep diff 1.1e-6; EASY 88 % / HARD 84 % stayed (Python eval 92 / 80) |
-| raw accel as "up" | **EASY 4 % / HARD 0 %.** Up error median 24 deg, p95 125 deg |
-| imu_filter tau 1 s | 52 / 36 %, p95 10 deg |
-| imu_filter tau 5 s, 500 Hz | **84 / 64 %**, p95 2.6 deg (same as true obs) |
-| + MPU noise (0.02 g, 0.01 rad/s) | 76 / 60 % |
-| + 2 / 5 / 10 / 20 ms actuation latency | HARD 76 / 60 / 64 / 36 % |
-| C3 build | Arduino core 3.0.7: 328 kB flash, 12 kB RAM |
+Replace `/dev/ttyACM0` with the board's serial port. The build pins pioarduino 51.03.06 and Arduino ESP32 3.0.7. USB CDC is enabled at boot. If the board does not enter the bootloader automatically, hold BOOT while reconnecting USB, then retry the upload.
 
-The policy needs the up vector to 1-2 deg; the filter gives that, raw accel does not.
-Latency is the remaining gap: 5 ms is free, 20 ms halves the success rate. Real latency is
-likely 10-20 ms (servo pulse framing 0-20 ms, DLPF ~5 ms). Options: 200 Hz servo PWM, or
-retrain with 0-20 ms random delay and the IMU filter in the loop (`eval_imu_obs.py` is the acceptance test).
+1. Start with the `dry_run` build. Hold the robot still through gyro calibration and filter initialization. Upright, the reported up vector should be approximately `(0, 0, 1)`. Check that tilts and gyro signs match the foot frame.
+2. Assemble the arm straight at zero command. `SERVO_CENTER_US`, `SERVO_SIGN`, and `IMU_TO_FOOT` in `src/main.cpp` hold the calibration. `SERVO_CENTER_MODE` defaults to 0. Setting it to 1 holds center, 2 sweeps the endpoints, and 3 steps each joint for sign checks. These explicit calibration modes drive the servos.
+3. Power the servos from the separate 5 V supply with a common ground. Powering them through the board's USB supply caused over-current trips during bring-up.
+4. Build and upload the live controller after checking the frame and servo centers.
 
-## Hardware (2026-10-18)
+```sh
+pio run -d SelfRisingRobot -e wifiduino32c3 --target upload --upload-port /dev/ttyACM0
+pio device monitor --port /dev/ttyACM0 --baud 115200
+```
 
-* MPU6050 at 0x68 on SDA GPIO 6 / SCL GPIO 7. Servos on GPIO 4 (lower) and GPIO 3 (upper),
-  powered from the buck (USB tripped the laptop's current limit).
-* The wifiduino board sends `Serial` to the UART pins: `-DARDUINO_USB_CDC_ON_BOOT=1`.
-* Float inference is 10 ms on the C3 (no FPU). The int16 path is 0.58 ms.
-* 0.04 rad/s of residual gyro bias became 11 deg of phantom tilt through the tau 5 s filter:
-  stillness-checked boot calibration plus online bias tracking at rest.
-* IMU is mounted rotated 180 deg about z relative to the sim foot frame. Servo signs +1.
-* Servo travel ~750 us/rad, so +-1.57 rad clamps at ~+-1.33 rad.
-* Gyro sampled in phase with the 50 Hz servo pulse reads a constant fake 0.7 rad/s;
-  averaging over the 20 ms tick nulls it.
-* Servo pins were swapped (GPIO 3 drove the upper joint); found by sweeping each servo
-  while logging the IMU, fixed 2026-10-28.
+The live controller centers the arm at startup, calibrates the gyro, then waits for the IMU filter to initialize. Keep the robot still until the initialization message clears.
 
-Raw policy on hardware: thrashes when upright (commands bang between +-1.57, gyro +-6 rad/s),
-settles into a lean the sim does not have, never gets up from the side. Suspects in order:
-latency, unmodelled mass (buck, wiring), servo travel/torque, zero-noise training.
+## Prebuilt release images
 
-## Firmware behaviour
+The GitHub release includes `standup-v1.0.0-dry-run.bin` and `standup-v1.0.0-live.bin`. Each combines the bootloader, partition table, OTA initialization data, and application for flashing at address zero. Download `SHA256SUMS` with the chosen image and verify its checksum before flashing.
 
-The policy reliably gets the base flat but thrashes once upright, so `main.cpp` only uses it
-for righting:
+```sh
+sha256sum --ignore-missing -c SHA256SUMS
+python -m pip install esptool==4.8.1
+python -m esptool --chip esp32c3 --port /dev/ttyACM0 write_flash 0x0 standup-v1.0.0-dry-run.bin
+```
 
-* HOLD: both servos at 0 rad. Boots here. If up_z < 0.9 for 1 s continuously -> RIGHTING.
-* RIGHTING: policy drives the servos until up_z > 0.95 for 100 ms -> STRAIGHTEN.
-* STRAIGHTEN: ramp both to 0 -> HOLD.
+Use the live image after completing calibration. On macOS, use `shasum -a 256` to inspect the digest. These images target the board, wiring, and flash layout described above.
 
-Everything sent to the servos is slew limited to 3 rad/s; obs[6..7] carry the slewed value.
-Four tip-overs in a row righted in 0.6-1.2 s each (2026-10-18 log).
+## Control loop
 
-## Bring-up checklist
+The MPU6050 is sampled at 500 Hz. A complementary filter integrates gyro rotation and slowly corrects the up vector from acceleration, with a 5 s time constant and stillness checks for initialization. Gyro bias is calibrated at boot and tracked at rest. The policy receives averaged gyro samples every 20 ms and runs through the int16 inference path.
 
-1. `DRY_RUN 1`: hold upright and still, obs[0:3] ~ (0, 0, 1). Tilt about servo1's axis: obs[1]
-   moves; about servo2's: obs[0] moves. Otherwise fix `IMU_TO_FOOT`.
-2. Gyro signs follow the right-hand rule about the same axes; noise at rest < 0.05 rad/s.
-3. Both commands 0 = straight line (`SERVO_CENTER_US`). `SERVO_CENTER_MODE 3` steps each
-   servo; the foot's up vector must move the way the sim says, else flip `SERVO_SIGN`.
-4. `DRY_RUN 0`, hold still until "waiting for IMU filter init" stops, let go, then tip it.
+| State | Behavior and transition |
+| --- | --- |
+| HOLD | Command both servos to zero. Start here. After up_z stays below 0.9 for 1 s, enter RIGHTING. |
+| RIGHTING | Use the policy until up_z exceeds 0.95 for five ticks, then enter STRAIGHTEN. |
+| STRAIGHTEN | Ramp both commands to zero, then return to HOLD. |
+
+All normal servo commands are limited to 3 rad/s. The previous command in the next observation includes that slew limit. The raw policy tended to thrash once upright, which led to the explicit straightening and holding states.
+
+## Export another trained policy
+
+```sh
+python RL/export_policy.py RL/runs/<timestamp>
+sh SelfRisingRobot/test/pc/run.sh
+python RL/eval_c_policy.py RL/runs/<timestamp> --q --seed 0
+python RL/eval_imu_obs.py --q --noise --delay-ms 20 --seed 0
+pio run -d SelfRisingRobot -e dry_run
+```
+
+Export requires an eight-input, two-output actor with two 64-unit Tanh hidden layers. The generated headers include checkpoint and normalization hashes. The IMU evaluator uses the weights in the compiled host library, so rebuild the library after each export. The firmware and host use the same C policy and filter sources.
+
+## Measurements and limits
+
+The October 17 simulation tests found that raw acceleration produced 0% hard-start success, while the 5 s complementary filter recovered 64% standing at the end. Adding 20 ms of actuation delay reduced that result to 36%. These were historical 25-episode measurements. Use the seeded evaluation commands in the README for repeatable comparisons with the release checkpoint.
+
+Float inference measured about 10 ms on the ESP32-C3. The int16 path measured about 0.58 ms, with about 0.002 rad maximum error on the reference vectors. Residual gyro bias and servo vibration affected the first live tests, motivating bias tracking and tick averaging.
+
+On October 18, four consecutive tip-overs were recovered using policy righting followed by straightening and holding. The righting phase took 0.6–1.2 s. The October 28 updates added the corrected servo pins, a continuous one-second tip delay, and the 3 rad/s slew limit. The release has been rebuilt and checked in simulation and on the host, with hardware performance recorded from those earlier trials. The complete release firmware has not received a new physical-robot validation.
+
+The training model uses ideal IMU orientation and omits some wiring mass, pulse timing, servo vibration, and travel differences. Training success rates therefore describe the simulated task. The included STL meshes and MuJoCo XML define the geometry and modeled masses. Physical reproduction also requires assembling and calibrating the robot to those dimensions.

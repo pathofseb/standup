@@ -1,43 +1,17 @@
-"""
-Run the C policy in the sim on the observation the firmware builds: a MuJoCo
-accelerometer + gyro on the foot, fed through the same imu_filter.c (via ctypes).
-
-    python eval_imu_obs.py [run_dir] [--tau 5] [--imu-hz 500] [--noise] [--delay] [--delay-ms N] [--raw]
-
---raw         no filter, up = accel/|accel|
---noise       MPU6050-like noise: accel 0.02 g, gyro 0.01 rad/s
---delay       one control tick (20 ms) of sensor-to-servo latency
---delay-ms N  actuation latency: the new servo target lands N ms into the tick
-
-Build the .so first: ../SelfRisingRobot/test/pc/run.sh
-"""
-import os
-import re
-import sys
+"""Evaluate the embedded policy with simulated IMU filtering, noise and latency."""
+import argparse
+from collections import deque
 import ctypes
+from pathlib import Path
 
-import numpy as np
 import mujoco
+import numpy as np
 
-from simulation import MujocoEnv
-from eval import XML_PATH, newest_run, summarize, N_EPISODES
+from eval import N_EPISODES, rollout, summarize
 from eval_c_policy import CPolicy, SO_PATH
+from simulation import MujocoEnv
 
 G = 9.81
-
-
-def make_imu_xml():
-    """robo1.xml plus an accelerometer + gyro at the foot's inertial centre."""
-    xml = open(XML_PATH).read()
-    xml = re.sub(r'(<body name="foot"[^>]*>\s*<joint type="free"/>)',
-                 r'\1\n      <site name="imu" pos="0.079759 -0.079713 0.078911" size="0.002"/>', xml, count=1)
-    xml = xml.replace("</worldbody>",
-                      "</worldbody>\n  <sensor>\n    <accelerometer name=\"acc\" site=\"imu\"/>\n"
-                      "    <gyro name=\"gyr\" site=\"imu\"/>\n  </sensor>")
-    path = os.path.join(os.path.dirname(XML_PATH), f".robo1_imu_{os.getpid()}.xml")
-    with open(path, "w") as f:
-        f.write(xml)
-    return path
 
 
 class CImuFilter:
@@ -45,10 +19,12 @@ class CImuFilter:
         _fields_ = [("up", ctypes.c_float * 3), ("init", ctypes.c_int)]
 
     def __init__(self, so_path=SO_PATH):
-        self.lib = ctypes.CDLL(so_path)
+        self.lib = ctypes.CDLL(str(so_path))
         self.lib.imu_filter_update.argtypes = [ctypes.POINTER(self.State), ctypes.POINTER(ctypes.c_float),
                                                ctypes.POINTER(ctypes.c_float), ctypes.c_float, ctypes.c_float]
+        self.lib.imu_filter_update.restype = None
         self.lib.imu_filter_reset.argtypes = [ctypes.POINTER(self.State)]
+        self.lib.imu_filter_reset.restype = None
         self.state = self.State()
         self.reset()
 
@@ -69,139 +45,129 @@ class CImuFilter:
         return bool(self.state.init)
 
 
+
 class ImuEnv(MujocoEnv):
-    """MujocoEnv with the obs built the way main.cpp builds it."""
-    def __init__(self, xml_path, tau=5.0, imu_hz=500, noise=False, delay=False, raw=False, delay_ms=0, seed=0):
-        super().__init__(xml_path)
+    def __init__(self, xml_path=None, tau=5.0, imu_hz=500, noise=False, delay=False,
+                 raw=False, delay_ms=0, seed=0):
+        if xml_path is None:
+            super().__init__()
+        else:
+            super().__init__(xml_path)
+        if tau <= 0 or imu_hz <= 0 or delay_ms < 0:
+            raise ValueError("tau and imu-hz must be positive, and delay-ms must be nonnegative")
         self.tau, self.noise, self.delay, self.raw = tau, noise, delay, raw
         self.delay_steps = int(round(delay_ms / (1000.0 * self.model.opt.timestep)))
-        self.prev_action = np.zeros(self.model.nu)
-        self.sub = max(1, int(round(1.0 / (imu_hz * self.model.opt.timestep))))   # physics steps per IMU sample
+        self.commands = deque()
+        self.sub = max(1, int(round(1.0 / (imu_hz * self.model.opt.timestep))))
+        if self.FRAME_SKIP % self.sub:
+            raise ValueError("The IMU sample interval must divide the 20 ms control tick")
         self.rng = np.random.default_rng(seed)
         self.acc_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SENSOR, "acc")
         self.gyr_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SENSOR, "gyr")
+        if self.acc_id < 0 or self.gyr_id < 0:
+            raise ValueError("The model must contain the acc and gyr IMU sensors")
         self.filt = CImuFilter()
         self.gyro = np.zeros(3)
         self.delayed = None
         self.up_err_deg = []
 
-    def _sensor(self, sid):
-        adr = self.model.sensor_adr[sid]
-        return self.data.sensordata[adr:adr + 3].copy()
+    def _sensor(self, sensor_id):
+        address = self.model.sensor_adr[sensor_id]
+        return self.data.sensordata[address:address + 3].copy()
 
     def _imu_sample(self):
         mujoco.mj_forward(self.model, self.data)
-        acc = self._sensor(self.acc_id) / G
-        gyr = self._sensor(self.gyr_id)
+        accel = self._sensor(self.acc_id) / G
+        gyro = self._sensor(self.gyr_id)
         if self.noise:
-            acc = acc + self.rng.normal(0, 0.02, 3)
-            gyr = gyr + self.rng.normal(0, 0.01, 3)
-        return acc, gyr
+            accel += self.rng.normal(0, 0.02, 3)
+            gyro += self.rng.normal(0, 0.01, 3)
+        return accel, gyro
 
     def _imu_tick(self, dt):
-        acc, self.gyro = self._imu_sample()
+        accel, self.gyro = self._imu_sample()
         if self.raw:
-            n = np.linalg.norm(acc)
-            if n > 0.2:
-                self.filt.state.up[:] = (acc / n).astype(np.float32)
+            length = np.linalg.norm(accel)
+            if length > 0.2:
+                self.filt.state.up[:] = (accel / length).astype(np.float32)
                 self.filt.state.init = 1
         else:
-            self.filt.update(self.gyro, acc, dt, self.tau)
+            self.filt.update(self.gyro, accel, dt, self.tau)
 
-    def reset(self, *a, **k):
+    def reset(self, seed=None, options=None):
+        if seed is not None:
+            self.rng = np.random.default_rng(seed)
+        self.commands = deque(np.zeros(self.model.nu) for _ in range(self.delay_steps))
         self.delayed = None
-        self.prev_action[:] = 0.0
-        obs, info = super().reset(*a, **k)
-        # The sim spawns already tipped; the real filter converged while standing. Start it from the true up.
+        self.gyro[:] = 0.0
         self.filt.reset()
-        self.filt.state.up[:] = MujocoEnv._get_obs(self)[0:3].astype(np.float32)
+        _, info = super().reset(seed=seed, options=options)
+        # Hardware initializes while standing. Seed the already-tipped simulation with true up.
+        self.filt.state.up[:] = MujocoEnv._get_obs(self)[:3].astype(np.float32)
         self.filt.state.init = 1
         self._imu_tick(self.model.opt.timestep)
-        return self._get_obs(), info
+        obs = self._get_obs()
+        self.delayed = obs.copy()
+        return obs, info
 
     def step(self, action):
-        # MujocoEnv.step with the IMU filter running between physics steps.
         action = np.clip(action, self.action_space.low, self.action_space.high)
         self.last_action[:] = action
-        self.data.ctrl[:] = self.prev_action if self.delay_steps > 0 else action
-        for i in range(self.FRAME_SKIP):
-            if i == self.delay_steps:
-                self.data.ctrl[:] = action
+        for step in range(self.FRAME_SKIP):
+            self.commands.append(action.copy())
+            self.data.ctrl[:] = self.commands.popleft()
             mujoco.mj_step(self.model, self.data)
-            if (i + 1) % self.sub == 0:
+            if (step + 1) % self.sub == 0:
                 self._imu_tick(self.model.opt.timestep * self.sub)
-        self.prev_action[:] = action
-        obs = self._get_obs()
-        reward = self._compute_reward()
-        terminated = self._check_termination()
-        for k in self.ep_sums:
-            self.ep_sums[k] += self.reward_terms[k]
-        self.com_z_max = max(self.com_z_max, self.reward_terms["com_z"])
-        self.step_counter += 1
-        truncated = self.step_counter >= self.step_limit
-        return obs, reward, terminated, truncated, {"rw": self.reward_terms}
+        obs, reward, terminated, truncated, info = self._finish_step()
+        true_up = MujocoEnv._get_obs(self)[:3]
+        self.up_err_deg.append(float(np.degrees(np.arccos(np.clip(
+            np.dot(obs[:3], true_up), -1, 1)))))
+        if self.delay:
+            previous = self.delayed
+            self.delayed = obs.copy()
+            obs = previous
+        return obs, reward, terminated, truncated, info
 
     def _get_obs(self):
-        true_up = MujocoEnv._get_obs(self)[0:3]
-        up = self.filt.up if self.filt.init else true_up
-        self.up_err_deg.append(float(np.degrees(np.arccos(np.clip(np.dot(up, true_up), -1, 1)))))
-        obs = np.concatenate([up, self.gyro, self.last_action])
-        if self.delay:
-            out = obs if self.delayed is None else self.delayed
-            self.delayed = obs
-            obs = out
-        return obs
-
-
-def rollout(cpol, env, easy, n_episodes=N_EPISODES):
-    env.set_difficulty(0.5 if easy else 1.0)
-    eps = []
-    for _ in range(n_episodes):
-        obs, _ = env.reset()
-        n = stand = flat = 0
-        com_max = float(env.data.subtree_com[0, 2])
-        while True:
-            obs, _, term, trunc, _ = env.step(cpol(obs))
-            t = env.reward_terms
-            n += 1
-            stand += t["stand"] > 0
-            flat += t["flat"] > 0
-            com_max = max(com_max, t["com_z"])
-            if term or trunc:
-                break
-        eps.append({"stand": stand / n, "flat": flat / n, "com_max": com_max,
-                    "final_up": t["foot_orientation"], "final_stand": t["stand"] > 0,
-                    "got_up": stand > 0})
-    return eps
-
-
-def arg(flag, default):
-    return type(default)(sys.argv[sys.argv.index(flag) + 1]) if flag in sys.argv else default
+        up = self.filt.up if self.filt.init else MujocoEnv._get_obs(self)[:3]
+        return np.concatenate([up, self.gyro, self.last_action])
 
 
 def main():
-    pos = [a for i, a in enumerate(sys.argv[1:], 1) if not a.startswith("--") and not sys.argv[i - 1].startswith("--")]
-    run_dir = pos[0] if pos else newest_run()
-    tau, imu_hz, delay_ms = arg("--tau", 5.0), arg("--imu-hz", 500), arg("--delay-ms", 0)
-    noise, delay, raw = "--noise" in sys.argv, "--delay" in sys.argv, "--raw" in sys.argv
-
-    cpol = CPolicy(SO_PATH)
-    xml = make_imu_xml()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run_dir", nargs="?", type=Path,
+                        help="Optional label for the run whose weights were exported.")
+    parser.add_argument("--tau", type=float, default=5.0)
+    parser.add_argument("--imu-hz", type=int, default=500)
+    parser.add_argument("--noise", action="store_true")
+    parser.add_argument("--delay", action="store_true", help="Delay observations by one control tick.")
+    parser.add_argument("--delay-ms", type=float, default=0, help="Actuation delay in milliseconds.")
+    parser.add_argument("--raw", action="store_true", help="Use normalized accelerometer readings as up.")
+    parser.add_argument("--q", action="store_true", help="Use the firmware's int16 inference.")
+    parser.add_argument("--episodes", type=int, default=N_EPISODES)
+    parser.add_argument("--seed", type=int, default=0)
+    args = parser.parse_args()
+    if args.episodes < 1 or args.tau <= 0 or args.imu_hz <= 0 or args.delay_ms < 0:
+        parser.error("episodes, tau and imu-hz must be positive, and delay-ms must be nonnegative")
+    policy = CPolicy(quantized=args.q)
+    env = ImuEnv(tau=args.tau, imu_hz=args.imu_hz, noise=args.noise,
+                 delay=args.delay, raw=args.raw, delay_ms=args.delay_ms, seed=args.seed)
     try:
-        env = ImuEnv(xml, tau=tau, imu_hz=imu_hz, noise=noise, delay=delay, raw=raw, delay_ms=delay_ms)
-        env.reset(seed=0)
-        acc, _ = env._imu_sample()
-        print(f"run {os.path.basename(run_dir)}  obs = {'raw accel' if raw else f'imu_filter.c tau={tau}s @ {imu_hz} Hz'}"
-              f"{' + noise' if noise else ''}{' + 20 ms delay' if delay else ''}{f' + {delay_ms} ms actuation delay' if delay_ms else ''}")
-        print(f"after reset: |accel| = {np.linalg.norm(acc):.2f} g (the 2 mm spawn drop leaves the sim robot "
-              f"in free fall for its first tick; the real robot starts at rest)")
-        print(f"\n{N_EPISODES} deterministic episodes per start type:")
-        summarize("EASY", rollout(cpol, env, easy=True))
-        summarize("HARD", rollout(cpol, env, easy=False))
-        e = np.array(env.up_err_deg)
-        print(f"\nup-vector error vs true R[2,:], deg: median {np.median(e):.2f}  p95 {np.percentile(e, 95):.2f}  max {e.max():.1f}")
+        print(f"Embedded {'int16' if args.q else 'float'} policy, "
+              f"up={'raw accel' if args.raw else 'complementary filter'}, "
+              f"tau={args.tau}s, noise={args.noise}, actuation delay={args.delay_ms}ms, "
+              f"observation delay={20 if args.delay else 0}ms")
+        if args.run_dir:
+            print(f"Run label {args.run_dir}; weights come from the compiled C library.")
+        print(f"{args.episodes} episodes per start type, seed {args.seed}")
+        summarize("EASY", rollout(policy, env, True, args.episodes, args.seed))
+        summarize("HARD", rollout(policy, env, False, args.episodes, args.seed))
+        errors = np.asarray(env.up_err_deg)
+        print(f"Up-vector error in degrees, median {np.median(errors):.2f}, "
+              f"p95 {np.percentile(errors, 95):.2f}, max {errors.max():.1f}")
     finally:
-        os.remove(xml)
+        env.close()
 
 
 if __name__ == "__main__":

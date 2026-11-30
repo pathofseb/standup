@@ -1,5 +1,6 @@
 # python
 venv/
+.venv/
 __pycache__/
 *.pyc
 
@@ -17,4 +18,5 @@ MUJOCO_LOG.TXT
 # platformio
 SelfRisingRobot/.pio/
 SelfRisingRobot/test/pc/build/
-RL/.robo1_imu_*.xml
+!RL/pretrained/ppo_mujoco_env.zip
+!RL/pretrained/vec_normalize.pkl

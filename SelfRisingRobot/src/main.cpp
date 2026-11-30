@@ -9,7 +9,9 @@
 #include "imu_filter.h"
 
 // ---------------------------------------------------------------- config ----
+#ifndef DRY_RUN
 #define DRY_RUN 0              // 1: print obs/act, never drive the servos
+#endif
 #ifndef SERVO_CENTER_MODE
 #define SERVO_CENTER_MODE 0    // 1: hold 0 rad; 2: sweep end<->centre; 3: servo sign test
 #endif
@@ -182,8 +184,6 @@ void setup() {
 #if SERVO_CENTER_MODE == 1 || SERVO_CENTER_MODE == 2
     servo_write_us(PIN_SERVO1, 0, rad_to_us(0, 0.0f));
     servo_write_us(PIN_SERVO2, 1, rad_to_us(1, 0.0f));
-    servo_write_us(PIN_SERVO1, 0, rad_to_us(0, 0.0f));
-    servo_write_us(PIN_SERVO2, 1, rad_to_us(1, 0.0f));
     while (true) {
 #if SERVO_CENTER_MODE == 2
         Serial.printf("SERVO SWEEP: both -> %.0f us (GPIO %d, GPIO %d)\n", SERVO_MIN_US, PIN_SERVO1, PIN_SERVO2);
@@ -241,23 +241,6 @@ void setup() {
         Serial.println("  moved during calibration -- hold still, retrying");
     }
 
-#if BENCH
-    {   // soft-float MACs vs expf vs tanhf
-        volatile float acc = 0; float x[64]; for (int i = 0; i < 64; i++) x[i] = 0.01f * i;
-        uint32_t t0 = micros();
-        for (int o = 0; o < 74; o++) for (int i = 0; i < 64; i++) acc += POLICY_W1[(o % 64) * 64 + i] * x[i];
-        uint32_t t_mac = micros() - t0;                 // 4736 MACs
-        t0 = micros(); for (int i = 0; i < 130; i++) acc += expf(x[i % 64] - 0.3f);
-        uint32_t t_exp = micros() - t0;
-        t0 = micros(); for (int i = 0; i < 130; i++) acc += tanhf(x[i % 64] - 0.3f);
-        uint32_t t_tanh = micros() - t0;
-        t0 = micros(); for (int i = 0; i < 130; i++) acc += 1.0f / (x[i % 64] + 1.0f);
-        uint32_t t_div = micros() - t0;
-        Serial.printf("BENCH cpu %lu MHz: 4736 MAC %lu us, 130 expf %lu us, 130 tanhf %lu us, 130 fdiv %lu us\n",
-                      (unsigned long)getCpuFrequencyMhz(), (unsigned long)t_mac, (unsigned long)t_exp,
-                      (unsigned long)t_tanh, (unsigned long)t_div);
-    }
-#endif
     policy_q_init();             // int16 path: float inference is 10 ms on the C3, this is < 1 ms
     imu_filter_reset(&filt);
     delay(2000);                 // time to let go

@@ -1,7 +1,8 @@
 # Experiment log
 
-One entry per training run. Eval = `python eval.py runs/<dir>`, 25 deterministic
-episodes per row. EASY = tilt 22-45 deg, HARD = tilt 45-90 deg (lands as a line on
+Historical measurements from the development runs, with 25 deterministic
+episodes per row. Evaluation seeds were unrecorded. See the main README for
+seeded release results and commands. EASY = tilt 22-45 deg, HARD = tilt 45-90 deg (lands as a line on
 the floor, the real task). Success metric is the HARD row.
 
 | Run | Change vs previous | HARD got up | HARD stayed | HARD stand% | EASY stayed |

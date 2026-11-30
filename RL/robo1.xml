@@ -14,15 +14,7 @@
 
   <default>
     <joint type="hinge" limited="true" range="-1.57079632679 1.57079632679"/>
-    <!-- MG90S servo model. Spec: stall 0.18-0.22 N.m (4.8-6 V), no-load speed
-         0.1 s / 60 deg = ~10.5 rad/s. A servo is a DC motor behind a stiff
-         position loop, so: forcerange = stall torque; kp high enough that full
-         torque is reached within a few degrees of error; kv = stall / no-load
-         speed, which gives the motor's linear torque-speed curve and therefore
-         the rate limit. Measured in sim: 1.2 rad step reaches 90% in 115 ms
-         (spec ~115 ms), 2% overshoot. The old values (kp 0.5, force +-1.0)
-         were 5x stronger than the real servo at large error and could not even
-         hold a target against gravity (0.03 rad steady-state droop). -->
+    <!-- MG90S approximation, 0.2 N.m stall torque and about 10 rad/s unloaded. -->
     <position ctrllimited="true" ctrlrange="-1.57079632679 1.57079632679"
               forcelimited="true" forcerange="-0.2 0.2"
               kp="4.0" kv="0.02"/>
@@ -34,6 +26,7 @@
 
     <body name="foot" pos="0 0 0.0">
       <joint type="free"/>
+      <site name="imu" pos="0.079759 -0.079713 0.078911" size="0.002" rgba="0 0 0 0"/>
       <inertial pos="0.079759 -0.079713 0.078911" mass="0.017628"
                 fullinertia="7.818e-6 5.908792e-6 1.1153122e-5 -4.3788e-8 -4.37317e-7 1.1931e-8"/>
       <geom type="mesh" mesh="foot" rgba="1 0.45 0.45 1"/>
@@ -93,6 +86,11 @@
     <geom name="ground_visual" type="plane" size="5 5 0.1" pos="0 0 -0.008"
           contype="0" conaffinity="0" rgba="0.0 0.5 0.0 1"/>
   </worldbody>
+
+  <sensor>
+    <accelerometer name="acc" site="imu"/>
+    <gyro name="gyr" site="imu"/>
+  </sensor>
 
   <actuator>
     <position name="servo1_pos" joint="servo1_joint"/>

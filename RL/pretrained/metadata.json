@@ -1,0 +1,78 @@
+{
+  "training_run": "2026-10-10_23-54-38",
+  "training_steps": 4521984,
+  "training_seed": null,
+  "initial_training_steps": 3010560,
+  "resume_requested_steps": 1500000,
+  "observation": [
+    "up_x",
+    "up_y",
+    "up_z",
+    "gyro_x_rad_s",
+    "gyro_y_rad_s",
+    "gyro_z_rad_s",
+    "last_servo1_rad",
+    "last_servo2_rad"
+  ],
+  "actor_hidden_layers": [
+    64,
+    64
+  ],
+  "activation": "tanh",
+  "control_hz": 50,
+  "historical_hard_start_evaluation": {
+    "episodes": 25,
+    "got_up_percent": 84,
+    "standing_at_end_percent": 76,
+    "seed": null
+  },
+  "files": {
+    "ppo_mujoco_env.zip": "150a500aee46f72ba1cc60f14a1f52c58d2678adc39afca6bc6f4bc34f2ed452",
+    "vec_normalize.pkl": "79419659c2457cf6713d637a307f01c2515a3d59d03433e83dd02d0ac098c064"
+  },
+  "release_evaluation": {
+    "seed": 0,
+    "episodes_per_start_type": 25,
+    "easy_tilt_degrees": [
+      22.5,
+      45
+    ],
+    "hard_tilt_degrees": [
+      45,
+      90
+    ],
+    "ppo": {
+      "easy_got_up_percent": 88,
+      "easy_ended_standing_percent": 72,
+      "hard_got_up_percent": 60,
+      "hard_ended_standing_percent": 56
+    },
+    "c_float": {
+      "easy_got_up_percent": 88,
+      "easy_ended_standing_percent": 80,
+      "hard_got_up_percent": 60,
+      "hard_ended_standing_percent": 60,
+      "lockstep_max_error_rad": 9.54e-07
+    },
+    "c_int16": {
+      "easy_got_up_percent": 88,
+      "easy_ended_standing_percent": 84,
+      "hard_got_up_percent": 60,
+      "hard_ended_standing_percent": 52,
+      "lockstep_max_error_rad": 0.00346
+    },
+    "c_int16_imu": {
+      "easy_got_up_percent": 88,
+      "easy_ended_standing_percent": 60,
+      "hard_got_up_percent": 60,
+      "hard_ended_standing_percent": 48
+    },
+    "lockstep_steps": 5000,
+    "c_int16_imu_noise_delay_20ms": {
+      "easy_got_up_percent": 84,
+      "easy_ended_standing_percent": 44,
+      "hard_got_up_percent": 68,
+      "hard_ended_standing_percent": 20
+    }
+  }
+}

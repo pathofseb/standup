@@ -3,6 +3,13 @@
 set -e
 cd "$(dirname "$0")"
 mkdir -p build
-gcc -std=c99 -O2 -Wall -Wextra -I../../lib/policy -o build/check_policy check_policy.c ../../lib/policy/policy.c -lm
-gcc -std=c99 -O2 -Wall -Wextra -fPIC -shared -I../../lib/policy -o build/libpolicy.so ../../lib/policy/policy.c ../../lib/policy/imu_filter.c -lm
+compiler=${CC:-cc}
+library=build/libpolicy.so
+shared_flag=-shared
+if [ "$(uname -s)" = Darwin ]; then
+    library=build/libpolicy.dylib
+    shared_flag=-dynamiclib
+fi
+"$compiler" -std=c99 -O2 -Wall -Wextra -I../../lib/policy -o build/check_policy check_policy.c ../../lib/policy/policy.c -lm
+"$compiler" -std=c99 -O2 -Wall -Wextra -fPIC "$shared_flag" -I../../lib/policy -o "$library" ../../lib/policy/policy.c ../../lib/policy/imu_filter.c -lm
 ./build/check_policy

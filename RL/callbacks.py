@@ -61,7 +61,6 @@ class VideoRecorderCallback(BaseCallback):
         self.frame_skip = frame_skip
         self.fps = fps
 
-        os.environ.setdefault("MUJOCO_GL", "egl")   # set here, not at import: the live viewer needs glfw
         self._env = env
 
         self._cam = mujoco.MjvCamera()
@@ -77,7 +76,7 @@ class VideoRecorderCallback(BaseCallback):
         except Exception as e:
             self._renderer = None
             print(f"[gif] renderer FAILED ({type(e).__name__}: {e}). GIF logging OFF. "
-                  f"Try MUJOCO_GL=egl or `apt install libosmesa6`.")
+                  "Use --no-video for training without a display, or set MUJOCO_GL before starting Python.")
 
     def _record_clip(self):
         env = self._env
@@ -114,6 +113,11 @@ class VideoRecorderCallback(BaseCallback):
             except Exception as e:                       # never let a render failure kill training
                 print(f"[gif] FAILED to record/log clip: {type(e).__name__}: {e}")
         return True
+
+    def _on_training_end(self):
+        if self._renderer is not None:
+            self._renderer.close()
+        self._env.close()
 
 
 class RewardBreakdownCallback(BaseCallback):
@@ -188,10 +192,7 @@ def _hp(v):
 
 
 class CurriculumCallback(BaseCallback):
-    """Anneals start-state difficulty: 0 until warmup_frac, linear to 1 by ramp_end_frac.
-
-    A fixed easy/hard split gave 94% on easy starts and 0% on hard ones.
-    """
+    """Hold difficulty at 0 during warmup, then ramp linearly to 1."""
 
     def __init__(self, total_timesteps, warmup_frac=0.10, ramp_end_frac=0.70,
                  verbose=0):
@@ -208,6 +209,9 @@ class CurriculumCallback(BaseCallback):
             return 1.0
         span = self.ramp_end_frac - self.warmup_frac
         return (progress - self.warmup_frac) / span
+
+    def _on_training_start(self):
+        self.training_env.env_method("set_difficulty", 0.0)
 
     def _on_step(self) -> bool:
         progress = self.num_timesteps / self.total_timesteps

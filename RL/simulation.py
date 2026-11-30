@@ -1,10 +1,12 @@
+import argparse
 import os
-import sys
 from datetime import datetime
+from pathlib import Path
 import gymnasium as gym
 from gymnasium import spaces
 import mujoco
 import numpy as np
+import torch
 from stable_baselines3 import PPO
 from stable_baselines3.common.env_checker import check_env
 from stable_baselines3.common.env_util import make_vec_env
@@ -14,8 +16,12 @@ import subprocess
 from callbacks import (VideoRecorderCallback, RewardBreakdownCallback,
                        HParamCallback, CurriculumCallback)
 
+BASE_DIR = Path(__file__).resolve().parent
+XML_PATH = str(BASE_DIR / "robo1.xml")
+
+
 class MujocoEnv(gym.Env):
-    def __init__(self, xml_path):
+    def __init__(self, xml_path=XML_PATH):
         super().__init__()
         self.model = mujoco.MjModel.from_xml_path(xml_path)
         self.data = mujoco.MjData(self.model)
@@ -24,7 +30,7 @@ class MujocoEnv(gym.Env):
         obs_dim = 8
         act_dim = self.model.nu
 
-        self.FRAME_SKIP = 20    # 20 ms control step. At 1 ms PPO's horizon (0.1 s) was far shorter than the 1.7 s righting move
+        self.FRAME_SKIP = 20    # 50 Hz control over 1 kHz physics
         self.step_counter = 0
         self.step_limit = 500   # 10 s of sim
 
@@ -36,12 +42,12 @@ class MujocoEnv(gym.Env):
         self.FLAT_THRESH = 0.95
         self.FLAT_BONUS = 1.0
         self.STAND_THRESH = 0.98
-        self.STRAIGHT_QPOS_TOL = 0.3  # 0.1 was never satisfied in 3M steps
+        self.STRAIGHT_QPOS_TOL = 0.3
         self.STRAIGHT_GAIN = 2.0      # continuous, so there is a gradient toward (0, 0)
         self.STAND_BONUS = 5.0        # contact AND flat AND straight
         self.HOLD_BONUS = 5.0         # ramps in over HOLD_FULL_STEPS of standing
         self.HOLD_FULL_STEPS = 50
-        # Worse than the worst grounded pose (-1) but only a nudge: -1.5 taught it to never move.
+        # Penalize flight without suppressing the dynamic righting motion.
         self.AIRBORNE_REWARD = -0.2
 
         # Start state: standing straight, tipped by an angle set by the curriculum.
@@ -49,7 +55,7 @@ class MujocoEnv(gym.Env):
         self.difficulty = 1.0
         self.TILT_MAX = np.pi / 2
         self.SPAWN_GAP = 0.002        # clearance under the lowest geom at spawn, m
-        self.SETTLE_STEPS = 20        # just enough to land; longer and every tilt past the balance point topples first
+        self.SETTLE_STEPS = 20        # preserve intermediate tilts during the curriculum
 
         # The '*_collision' geoms in robo1.xml are disabled; the unnamed mesh geoms are what collide.
         self.GROUND_GEOM = mujoco.mj_name2id(
@@ -110,13 +116,15 @@ class MujocoEnv(gym.Env):
         info = {}
         return obs, info
 
-    def step (self, action):
+    def step(self, action):
         action = np.clip(action, self.action_space.low, self.action_space.high)
         self.last_action[:] = action
         self.data.ctrl[:] = action
         for _ in range(self.FRAME_SKIP):
             mujoco.mj_step(self.model, self.data)
+        return self._finish_step()
 
+    def _finish_step(self):
         obs = self._get_obs()
         reward = self._compute_reward()
         terminated = self._check_termination()
@@ -311,33 +319,36 @@ def run_config(n_envs, xml_path):
 
 
 def main():
-    total_timesteps = int(sys.argv[1]) if len(sys.argv) > 1 else 1_000_000   # python simulation.py [total_timesteps]
-    xml_path = "/home/pathofseb/coding/standup/RL/robo1.xml"
+    parser = argparse.ArgumentParser(description="Train the standup PPO policy.")
+    parser.add_argument("steps", type=int, nargs="?", default=1_000_000)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--n-envs", type=int, default=6)
+    parser.add_argument("--n-steps", type=int, default=2048, help="Rollout steps per environment.")
+    parser.add_argument("--no-video", action="store_true", help="Train without an OpenGL context.")
+    args = parser.parse_args()
+    if args.steps <= 0 or args.n_envs <= 0 or args.n_steps <= 1:
+        parser.error("steps and n-envs must be positive, and n-steps must exceed 1")
+    torch.set_num_threads(1)
 
-    run_dir = os.path.join("runs", datetime.now().strftime("%Y-%m-%d_%H-%M-%S"))
-    os.makedirs(run_dir, exist_ok=True)
+    run_dir = BASE_DIR / "runs" / datetime.now().strftime("%Y-%m-%d_%H-%M-%S_%f")
+    run_dir.mkdir(parents=True)
     print(f"[run] outputs -> {run_dir}")
 
-    env = MujocoEnv(xml_path)
+    env = MujocoEnv()
     check_env(env)
-    obs, info = env.reset()
-    done = False
+    env.close()
     callback = SaveVecNormalizeCallback(
         save_freq=1000,
         save_path=os.path.join(run_dir, "vec_normalize.pkl"),
         verbose=1,
     )
 
-    while not done:                                  # one random episode as a smoke test
-        action = env.action_space.sample()
-        obs, reward, terminated, truncated, info = env.step(action)
-        done = terminated or truncated
-
     vec_env = make_vec_env(
         MujocoEnv,
-        n_envs=6,
-        env_kwargs={"xml_path": xml_path},
+        n_envs=args.n_envs,
+        seed=args.seed,
     )
+    vec_env.env_method("set_difficulty", 0.0)
     env = VecNormalize(vec_env, norm_obs=True, norm_reward=True, clip_obs=10.0)
 
     model = PPO("MlpPolicy",
@@ -347,33 +358,37 @@ def main():
                 ent_coef=0.01,
                 learning_rate=3e-4,
                 gamma=0.995,   # 200 control steps = 4 s horizon
+                n_steps=args.n_steps,
+                seed=args.seed,
+                device="cpu",
                 )
 
-    # save_freq is in callback steps: 25000 * 6 envs = every 150k timesteps, one GIF per checkpoint
+    # Callback frequency counts vector steps, with a checkpoint every 150k transitions.
     checkpoint_cb = CheckpointCallback(
-        save_freq=25000,
+        save_freq=max(1, 150_000 // args.n_envs),
         save_path=os.path.join(run_dir, "checkpoints"),
         name_prefix="ppo_standup",
         save_vecnormalize=True,
         verbose=1,
     )
-    gif_cb = VideoRecorderCallback(MujocoEnv(xml_path), render_freq=25000,
-                                   n_steps=500, frame_skip=5, verbose=1)
     reward_cb = RewardBreakdownCallback()
-    hparam_cb = HParamCallback(run_config(n_envs=6, xml_path=xml_path), verbose=1)
-    curriculum_cb = CurriculumCallback(total_timesteps,
+    hparam_cb = HParamCallback(run_config(n_envs=args.n_envs, xml_path=XML_PATH), verbose=1)
+    curriculum_cb = CurriculumCallback(args.steps,
                                        warmup_frac=CURRICULUM_WARMUP_FRAC,
                                        ramp_end_frac=CURRICULUM_RAMP_END_FRAC,
                                        verbose=1)
 
-    model.learn(
-        total_timesteps=total_timesteps,
-        callback=[callback, checkpoint_cb, gif_cb, reward_cb, hparam_cb,
-                  curriculum_cb],
-    )
-
-    model.save(os.path.join(run_dir, "ppo_mujoco_env"))
-    env.save(os.path.join(run_dir, "vec_normalize.pkl"))
+    callbacks = [callback, checkpoint_cb, reward_cb, hparam_cb, curriculum_cb]
+    if not args.no_video:
+        callbacks.append(VideoRecorderCallback(
+            MujocoEnv(), render_freq=max(1, 150_000 // args.n_envs),
+            n_steps=500, frame_skip=5, verbose=1))
+    try:
+        model.learn(total_timesteps=args.steps, callback=callbacks)
+        model.save(run_dir / "ppo_mujoco_env")
+        env.save(run_dir / "vec_normalize.pkl")
+    finally:
+        env.close()
     print(f"[run] done -> {run_dir}")
 
 if __name__ == "__main__":
